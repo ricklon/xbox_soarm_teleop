@@ -7,6 +7,7 @@ from xbox_soarm_teleop.cli.analyze_joint_diag import build_parser as build_analy
 from xbox_soarm_teleop.cli.diagnose_robot import build_parser as build_diagnose_robot_parser
 from xbox_soarm_teleop.cli.joint_rom_test import build_parser as build_joint_rom_parser
 from xbox_soarm_teleop.cli.record_xbox import build_parser as build_record_xbox_parser
+from xbox_soarm_teleop.cli.set_servo_id import build_parser as build_set_servo_id_parser
 from xbox_soarm_teleop.cli.simulate_mujoco import (
     PICK_PLACE_CUBE_START,
     STACK_CUBE_COUNT,
@@ -237,3 +238,19 @@ def test_record_xbox_parser_dual_joycon() -> None:
         ]
     )
     assert args.controller == "dual_joycon"
+
+
+def test_set_servo_id_parser() -> None:
+    parser = build_set_servo_id_parser()
+    args = parser.parse_args(["--port", "/dev/ttyACM0", "--old-id", "1", "--new-id", "6", "--yes"])
+    assert args.port == "/dev/ttyACM0"
+    assert args.old_id == 1
+    assert args.new_id == 6
+    assert args.yes is True
+
+
+def test_set_servo_id_scan_parser() -> None:
+    parser = build_set_servo_id_parser()
+    args = parser.parse_args(["--scan", "--max-id", "12"])
+    assert args.scan is True
+    assert args.max_id == 12

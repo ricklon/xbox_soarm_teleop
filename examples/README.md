@@ -33,12 +33,14 @@ specific debugging or calibration workflow.
 | `diagnostics/interactive_servo_test.py` | Manual motor inspection and jogging utility |
 | `diagnostics/read_servo_positions.py` | Poll servo positions through the LeRobot interface |
 | `diagnostics/go_home.py` | Send the arm to its home pose without entering teleop |
+| `diagnostics/set_servo_id.py` | Scan the Feetech bus or reprogram one servo ID |
 
 Preferred packaged commands for the documented diagnostics:
 - `uv run xbox-joint-diagnostic`
 - `uv run analyze-joint-diag`
 - `uv run diagnose-robot`
 - `uv run joint-rom-test`
+- `uv run set-servo-id`
 
 ## Legacy Demo Paths
 

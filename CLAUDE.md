@@ -16,7 +16,7 @@ Xbox controller teleoperation for the SO-ARM100/101 robotic arm using inverse ki
 - **Build Backend**: hatchling
 - **Linting/Formatting**: ruff
 - **Testing**: pytest
-- **Python Version**: 3.10 (LeRobot requirement)
+- **Python Version**: 3.12+
 
 ## Project Structure
 
@@ -88,7 +88,7 @@ SOFollower (Robot)
 
 ```bash
 # Environment setup
-uv venv --python 3.10
+uv venv --python 3.12
 source .venv/bin/activate
 uv pip install -e ".[dev]"
 
@@ -276,7 +276,7 @@ name = "xbox-soarm-teleop"
 version = "0.1.0"
 description = "Xbox controller teleoperation for SO-ARM100/101 using LeRobot IK"
 readme = "README.md"
-requires-python = ">=3.10,<3.11"
+requires-python = ">=3.12"
 license = {text = "MIT"}
 authors = [
     {name = "Rick Anderson", email = "rick.rickanderson@gmail.com"},
@@ -308,7 +308,7 @@ packages = ["src/xbox_soarm_teleop"]
 
 [tool.ruff]
 line-length = 104
-target-version = "py310"
+target-version = "py312"
 exclude = [".git", ".venv", "__pycache__", "dist", "build"]
 
 [tool.ruff.lint]

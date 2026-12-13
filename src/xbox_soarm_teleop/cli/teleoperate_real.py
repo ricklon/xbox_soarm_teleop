@@ -120,6 +120,130 @@ def warn_if_suspicious_pan_calibration(calibration_dir: Path, robot_id: str | No
         )
 
 
+# Constants for gripper qpos mapping in the MuJoCo mirror viewer.
+_MIRROR_GRIPPER_OPEN = 1.74533
+_MIRROR_GRIPPER_CLOSED = -0.174533
+
+
+def _init_sim_mirror(use_commanded: bool) -> dict | None:
+    """Initialize the MuJoCo passive viewer used to mirror the real robot.
+
+    Returns a state dict with model/data/joint_ids, or None on failure.
+    """
+    try:
+        import mujoco
+    except Exception as e:
+        print(f"Sim mirror: could not import mujoco: {e}", flush=True)
+        return None
+
+    if not URDF_PATH.exists():
+        print(f"Sim mirror: URDF not found at {URDF_PATH}", flush=True)
+        return None
+
+    try:
+        model = mujoco.MjModel.from_xml_path(str(URDF_PATH))
+    except Exception as e:
+        print(f"Sim mirror: failed to load model: {e}", flush=True)
+        return None
+
+    data = mujoco.MjData(model)
+
+    joint_ids: dict[str, int] = {}
+    for name in JOINT_NAMES:
+        jnt_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+        if jnt_id >= 0:
+            joint_ids[name] = jnt_id
+
+    # Initialize all mirrored joints to 0 (home) and forward kinematics.
+    for jnt_id in joint_ids.values():
+        qpos_adr = model.jnt_qposadr[jnt_id]
+        data.qpos[qpos_adr] = 0.0
+    mujoco.mj_forward(model, data)
+
+    return {
+        "model": model,
+        "data": data,
+        "joint_ids": joint_ids,
+        "use_commanded": use_commanded,
+        "viewer": None,
+    }
+
+
+def _apply_sim_mirror(
+    sim_mirror_state: dict,
+    joint_deg: np.ndarray | None,
+    gripper_pos: float,
+) -> None:
+    """Update the MuJoCo model qpos from joint degrees and gripper 0-1 position.
+
+    Args:
+        sim_mirror_state: State dict from _init_sim_mirror.
+        joint_deg: 5 joint angles in degrees (JOINT_NAMES[:-1] order) or None
+            to leave joints unchanged.
+        gripper_pos: Gripper position 0=open, 1=closed.
+    """
+    import mujoco
+
+    model = sim_mirror_state["model"]
+    data = sim_mirror_state["data"]
+    joint_ids = sim_mirror_state["joint_ids"]
+
+    if joint_deg is not None:
+        for i, name in enumerate(JOINT_NAMES[:-1]):
+            jnt_id = joint_ids.get(name)
+            if jnt_id is None or i >= len(joint_deg):
+                continue
+            qpos_adr = model.jnt_qposadr[jnt_id]
+            data.qpos[qpos_adr] = float(np.deg2rad(joint_deg[i]))
+
+    jnt_id = joint_ids.get("gripper")
+    if jnt_id is not None:
+        qpos_adr = model.jnt_qposadr[jnt_id]
+        data.qpos[qpos_adr] = _MIRROR_GRIPPER_OPEN - gripper_pos * (
+            _MIRROR_GRIPPER_OPEN - _MIRROR_GRIPPER_CLOSED
+        )
+
+    mujoco.mj_forward(model, data)
+
+
+def _sync_sim_mirror(
+    sim_mirror_state: dict,
+    robot,
+    commanded_joints_deg: np.ndarray | None,
+    commanded_gripper_01: float,
+) -> bool:
+    """Update the mirror viewer from either servo feedback or commanded values.
+
+    Returns True if the viewer is still running, False if it was closed.
+    """
+    viewer = sim_mirror_state.get("viewer")
+    if viewer is None or not viewer.is_running():
+        return False
+
+    if sim_mirror_state["use_commanded"]:
+        _apply_sim_mirror(sim_mirror_state, commanded_joints_deg, commanded_gripper_01)
+    else:
+        try:
+            obs = robot.get_observation()
+        except Exception:
+            obs = None
+        if obs is not None:
+            joints_deg = np.zeros(len(JOINT_NAMES) - 1, dtype=float)
+            for i, name in enumerate(JOINT_NAMES[:-1]):
+                key = f"{name}.pos"
+                if key in obs:
+                    joints_deg[i] = normalized_to_deg(float(obs[key]), name)
+            grip_key = "gripper.pos"
+            grip_01 = commanded_gripper_01
+            if grip_key in obs:
+                # Robot reports 0-100 (0=open, 100=closed in this convention).
+                grip_01 = float(np.clip(obs[grip_key] / 100.0, 0.0, 1.0))
+            _apply_sim_mirror(sim_mirror_state, joints_deg, grip_01)
+
+    viewer.sync()
+    return True
+
+
 def run_teleoperation(
     port: str,
     calibration_dir: Path | None = None,
@@ -168,6 +292,9 @@ def run_teleoperation(
     rerun_mode: str | None = None,
     rerun_addr: str = "0.0.0.0:9876",
     rerun_save: str = "session.rrd",
+    sim_mirror: bool = False,
+    sim_mirror_commanded: bool = False,
+    leader: bool = False,
 ):
     """Run teleoperation with real robot.
 
@@ -209,6 +336,17 @@ def run_teleoperation(
         strict_wrist_max_deg: Extra strict upper bound for wrist_flex in strict mode.
         ik_seed_from_feedback: If True, seed IK with measured joint positions.
         ik_seed_every: Seed IK every N control loops (cartesian mode only).
+        benchmark: If True, log per-frame timing data to a CSV file.
+        rerun_mode: Optional Rerun connection mode.
+        rerun_addr: gRPC address for Rerun serve/connect modes.
+        rerun_save: Output .rrd file path for Rerun save mode.
+        sim_mirror: If True, open a MuJoCo passive viewer that mirrors the
+            real robot's actual joint positions (from servo feedback).
+        sim_mirror_commanded: With sim_mirror, show commanded positions instead
+            of servo feedback.
+        leader: If True, treat the arm as a passive leader: disable motor
+            torque, send no commands, and only mirror actual joint positions
+            in the MuJoCo viewer. Implies sim_mirror with servo feedback.
     """
     import shutil
 
@@ -221,6 +359,12 @@ def run_teleoperation(
 
     control_mode = ControlMode(mode)
     print(f"Control mode: {control_mode.value.upper()}", flush=True)
+
+    if leader:
+        sim_mirror = True
+        sim_mirror_commanded = False
+        print("Leader-arm mode: motors will be disabled; mirroring actual "
+              "joint positions in the MuJoCo viewer.", flush=True)
 
     # Use project-local calibration directory by default
     if calibration_dir is None:
@@ -250,7 +394,7 @@ def run_teleoperation(
         jacobian_damping=jacobian_damping,
         announce_kinematics=True,
         keyboard_focus_target="this terminal",
-        enable_controller=not motion_routine,
+        enable_controller=not (motion_routine or leader),
     )
     kinematics = runtime.kinematics
     jacobian_ctrl = runtime.jacobian_controller
@@ -312,7 +456,7 @@ def run_teleoperation(
     elif control_mode == ControlMode.CARTESIAN:
         print("IK feedback seeding: OFF", flush=True)
 
-    if not motion_routine:
+    if not motion_routine and not leader:
         if not controller.connect():
             print(f"ERROR: Failed to connect to {runtime.controller_label}")
             if controller_type == "keyboard":
@@ -334,6 +478,8 @@ def run_teleoperation(
             use_jacobian=use_jacobian,
             exit_hint="Ctrl+C                    exit",
         )
+    elif leader:
+        print("Leader mode: no controller required.", flush=True)
     else:
         print("Motion routine enabled (no controller required).", flush=True)
         print("Ensure the arm is in home position and the area is clear.", flush=True)
@@ -347,6 +493,7 @@ def run_teleoperation(
         port=port,
         calibration_dir=calibration_dir,
         id=resolved_robot_id,
+        disable_torque_on_disconnect=not leader,
     )
     robot = SOFollower(robot_config)
 
@@ -368,6 +515,13 @@ def run_teleoperation(
             controller.disconnect()
         sys.exit(1)
 
+    if leader:
+        try:
+            robot.bus.disable_torque()
+            print("Leader mode: motor torque disabled (arm is free to move).", flush=True)
+        except Exception as e:
+            print(f"Warning: could not disable torque: {e}", flush=True)
+
     if motion_routine and control_mode == ControlMode.JOINT:
         print("ERROR: --motion-routine is not supported with --mode joint.", flush=True)
         if controller is not None:
@@ -376,6 +530,31 @@ def run_teleoperation(
         sys.exit(1)
 
     print("Robot connected!", flush=True)
+
+    # Optional MuJoCo mirror viewer
+    sim_mirror_state = None
+    if sim_mirror:
+        sim_mirror_state = _init_sim_mirror(sim_mirror_commanded)
+        if sim_mirror_state is not None:
+            try:
+                import mujoco.viewer
+
+                viewer = mujoco.viewer.launch_passive(
+                    sim_mirror_state["model"], sim_mirror_state["data"]
+                )
+                sim_mirror_state["viewer"] = viewer
+                print(
+                    "Sim mirror: ON (source="
+                    + ("commanded" if sim_mirror_commanded else "servo feedback")
+                    + ")",
+                    flush=True,
+                )
+            except Exception as e:
+                print(f"Sim mirror: failed to launch viewer: {e}", flush=True)
+                sim_mirror_state = None
+        else:
+            print("Sim mirror: FAILED to initialize (continuing without viewer)", flush=True)
+
     if motion_routine:
         print("\nMotion routine:", flush=True)
         print(
@@ -384,6 +563,9 @@ def run_teleoperation(
             flush=True,
         )
         print("  Ctrl+C: Stop\n", flush=True)
+    elif leader:
+        print("Leader mirroring active. Move the arm by hand; close the "
+              "viewer or Ctrl+C to exit.\n", flush=True)
     else:
         print("Teleoperation active. Ctrl+C to exit.\n", flush=True)
 
@@ -496,6 +678,35 @@ def run_teleoperation(
             frame_safety_joint_clip = 0
             frame_safety_reject = 0
 
+            if leader:
+                # Passive leader mode: only mirror actual joint positions.
+                if sim_mirror_state is not None:
+                    if not _sync_sim_mirror(sim_mirror_state, robot, None, 0.0):
+                        running = False
+                    else:
+                        import mujoco as _mj
+
+                        body_id = _mj.mj_name2id(
+                            sim_mirror_state["model"],
+                            _mj.mjtObj.mjOBJ_BODY,
+                            "gripper_frame_link",
+                        )
+                        ee_pos = (
+                            sim_mirror_state["data"].xpos[body_id].copy()
+                            if body_id >= 0
+                            else sim_mirror_state["data"].xpos[-1].copy()
+                        )
+                        print(
+                            f"EE: [{ee_pos[0]:.3f}, {ee_pos[1]:.3f}, {ee_pos[2]:.3f}]   ",
+                            end="\r",
+                            flush=True,
+                        )
+                elapsed = time.monotonic() - loop_start
+                if elapsed < LOOP_PERIOD:
+                    time.sleep(LOOP_PERIOD - elapsed)
+                loop_counter += 1
+                continue
+
             if motion_routine:
                 assert cartesian_state is not None
                 t = time.monotonic() - routine_start
@@ -561,6 +772,14 @@ def run_teleoperation(
                         joint_cmd.goals_deg,
                         mode=mode,
                     )
+                if sim_mirror_state is not None:
+                    cmd_joints = np.array(
+                        [joint_cmd.goals_deg[name] for name in JOINT_NAMES[:-1]],
+                        dtype=float,
+                    )
+                    cmd_grip = float(action.get("gripper.pos", 0.0)) / 100.0
+                    if not _sync_sim_mirror(sim_mirror_state, robot, cmd_joints, cmd_grip):
+                        running = False
                 elapsed = time.monotonic() - loop_start
                 if elapsed < LOOP_PERIOD:
                     time.sleep(LOOP_PERIOD - elapsed)
@@ -884,29 +1103,48 @@ def run_teleoperation(
                     )
 
             loop_counter += 1
+            if sim_mirror_state is not None:
+                if not _sync_sim_mirror(
+                    sim_mirror_state,
+                    robot,
+                    full_joint_pos_deg,
+                    cartesian_state.gripper_pos,
+                ):
+                    running = False
             elapsed = time.monotonic() - loop_start
             if elapsed < LOOP_PERIOD:
                 time.sleep(LOOP_PERIOD - elapsed)
 
     finally:
-        print("\nReturning to home position...", flush=True)
-        try:
-            # Send home position command
-            home_action = {}
-            home_deg = {name: HOME_POSITION_DEG[name] for name in JOINT_NAMES[:-1]}
-            for idx, name in enumerate(IK_JOINT_NAMES):
-                home_deg[name] = float(home_ik_joint_pos_deg[idx])
-            for name in JOINT_NAMES[:-1]:  # All except gripper
-                home_action[f"{name}.pos"] = deg_to_normalized(home_deg[name], name)
-            home_action["gripper.pos"] = 0.0  # Gripper closed
-            robot.send_action(home_action)
-            time.sleep(2.0)  # Wait for movement
-        except Exception as e:
-            print(f"Warning: Could not return home: {e}")
+        if not leader:
+            print("\nReturning to home position...", flush=True)
+            try:
+                # Send home position command
+                home_action = {}
+                home_deg = {name: HOME_POSITION_DEG[name] for name in JOINT_NAMES[:-1]}
+                for idx, name in enumerate(IK_JOINT_NAMES):
+                    home_deg[name] = float(home_ik_joint_pos_deg[idx])
+                for name in JOINT_NAMES[:-1]:  # All except gripper
+                    home_action[f"{name}.pos"] = deg_to_normalized(home_deg[name], name)
+                home_action["gripper.pos"] = 0.0  # Gripper closed
+                robot.send_action(home_action)
+                time.sleep(2.0)  # Wait for movement
+            except Exception as e:
+                print(f"Warning: Could not return home: {e}")
 
         if controller is not None:
             controller.disconnect()
-        robot.disconnect()
+        try:
+            robot.disconnect()
+        except Exception as e:
+            print(f"Warning: robot disconnect error (ignored): {e}", flush=True)
+        if sim_mirror_state is not None:
+            viewer = sim_mirror_state.get("viewer")
+            if viewer is not None:
+                try:
+                    viewer.close()
+                except Exception:
+                    pass
         if rerun_logger is not None:
             rerun_logger.close()
         if csv_file:
@@ -1251,6 +1489,27 @@ def build_parser() -> argparse.ArgumentParser:
         default="session.rrd",
         help="Output .rrd file path for --rerun-mode save. Default: session.rrd.",
     )
+    parser.add_argument(
+        "--sim-mirror",
+        action="store_true",
+        help="Open a MuJoCo passive viewer that mirrors the real robot's "
+        "actual joint positions (read from servo feedback) in real time. "
+        "Requires the URDF at assets/so101_abs.urdf.",
+    )
+    parser.add_argument(
+        "--sim-mirror-commanded",
+        action="store_true",
+        help="With --sim-mirror, show commanded joint positions instead of "
+        "servo feedback (default is servo feedback).",
+    )
+    parser.add_argument(
+        "--leader",
+        action="store_true",
+        help="Leader-arm mode: disable motor torque and only mirror the arm's "
+        "actual joint positions in the MuJoCo viewer (--sim-mirror is forced "
+        "on with servo feedback). No commands are sent to the motors. Use "
+        "this with a passive leader arm (no gears / motors off).",
+    )
     return parser
 
 
@@ -1335,6 +1594,9 @@ def main() -> None:
         rerun_mode=args.rerun_mode or ("spawn" if args.rerun else None),
         rerun_addr=args.rerun_addr,
         rerun_save=args.rerun_save,
+        sim_mirror=args.sim_mirror,
+        sim_mirror_commanded=args.sim_mirror_commanded,
+        leader=args.leader,
     )
 
 

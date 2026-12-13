@@ -3,7 +3,7 @@ name = "xbox-soarm-teleop"
 version = "0.1.0"
 description = "Xbox controller teleoperation for SO-ARM100/101 using LeRobot IK"
 readme = "README.md"
-requires-python = ">=3.10,<3.11"
+requires-python = ">=3.12"
 license = {text = "Apache-2.0"}
 authors = [
     {name = "Rick Anderson", email = "rick.rickanderson@gmail.com"},
@@ -47,6 +47,7 @@ analyze-joint-diag = "xbox_soarm_teleop.cli.analyze_joint_diag:main"
 diagnose-robot = "xbox_soarm_teleop.cli.diagnose_robot:main"
 joint-rom-test = "xbox_soarm_teleop.cli.joint_rom_test:main"
 xbox-joint-diagnostic = "xbox_soarm_teleop.cli.xbox_joint_diagnostic:main"
+set-servo-id = "xbox_soarm_teleop.cli.set_servo_id:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -57,7 +58,7 @@ packages = ["src/xbox_soarm_teleop"]
 
 [tool.ruff]
 line-length = 104
-target-version = "py310"
+target-version = "py312"
 exclude = [".git", ".venv", "__pycache__", "dist", "build"]
 
 [tool.ruff.lint]
